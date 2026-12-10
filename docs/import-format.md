@@ -141,3 +141,15 @@ Prepara `MIFPAPP/DATABASE/mifp.db` con la pipeline dati locale, quindi avvia:
 ```bash
 ./mifp local
 ```
+
+
+### Event INFO wizard: enrichment or explicit update
+
+The event-specific WEBSITE/INFO wizard offers **Enrich existing event** by
+default and **Update existing event** as an explicit metadata replacement.
+Ordinary data-portability and scraper imports retain their existing enrichment
+semantics. The event wizard's WEBSITE replacement option affects only website
+files; it never enables metadata replacement. See the [event package specification,
+Update and replace](../MIFPAPP/CORE/MIFP_EVENT_IMPORT_PACKAGE_SPEC.md#13-update-and-replace)
+for supported fields, identity checks, preview, cover reconciliation and transaction
+limits. Existing `mifp-content` v1 INFO packages remain compatible.

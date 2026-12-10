@@ -2129,6 +2129,11 @@ textarea:disabled { color: var(--text-3); background: var(--surface-3); border-c
 .setting-fact { display: flex; justify-content: space-between; padding: .55rem 0; border-top: 1px solid var(--border-soft); font-size: .74rem; }
 .php-policy div { display: grid; gap: .15rem; }
 .warning-accept { padding: .65rem; border: 1px solid var(--amber); border-radius: var(--radius); background: var(--amber-bg); }
+.event-metadata-preview { margin-top: .75rem; }
+.event-metadata-preview .data-table { min-width: 40rem; }
+.event-metadata-preview th, .event-metadata-preview td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
+.event-metadata-preview tbody td { white-space: pre-wrap; overflow: visible; text-overflow: clip; }
+.event-metadata-preview tbody th { padding: .42rem .6rem; text-align: left; font-size: .75rem; }
 .event-import-progress { min-height: 12rem; display: flex; justify-content: center; align-items: center; gap: .75rem; }
 .event-import-progress h2, .event-import-progress p { margin: 0; }
 .event-install-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .45rem; margin-top: .3rem; color: var(--text-3); font-size: .58rem; font-weight: 500; }

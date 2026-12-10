@@ -99,7 +99,7 @@ def event_import_validate():
                 assets_dir=Path(current_app.config["ASSETS_DIR"]),
                 events_domain=current_app.config["EVENTS_PUBLIC_BASE_URL"],
             )
-        (stage / "upload.json").write_text(json.dumps({"names": names}), encoding="utf-8")
+        (stage / "upload.json").write_text(json.dumps({"names": names, "metadata_preview": inspection.metadata_preview}), encoding="utf-8")
         return render_template(
             "dashboard/event_import.html",
             inspection=inspection,
@@ -138,6 +138,9 @@ def event_import_apply():
             # no second set of toggles that can contradict the uploaded packages.
             publish = inspection.website is not None
             import_metadata = inspection.info is not None
+            metadata_mode = request.form.get("metadata_mode", "enrich")
+            if import_metadata and meta.get("metadata_preview") != inspection.metadata_preview:
+                raise ValueError("Event metadata changed since preview; validate the package again.")
             forthcoming = None
             if import_metadata:
                 raw_forthcoming = request.form.get("forthcoming")
@@ -153,6 +156,7 @@ def event_import_apply():
                 publish_website=publish,
                 import_metadata=import_metadata,
                 forthcoming=forthcoming,
+                metadata_mode=metadata_mode,
                 replace=request.form.get("existing_mode") == "replace",
                 keep_rollback=request.form.get("keep_rollback") == "1",
                 public_base_url=current_app.config["EVENTS_PUBLIC_BASE_URL"],
@@ -160,10 +164,10 @@ def event_import_apply():
         audit_log(
             "event.import", "conference import completed",
             destination=result["destination"], website=result["website"], metadata=result["metadata"],
-            forthcoming=result.get("forthcoming"),
+            forthcoming=result.get("forthcoming"), metadata_mode=result.get("metadata_mode"),
         )
         shutil.rmtree(stage, ignore_errors=True)
-        event_action = {"CREATE": "created", "UPDATE": "updated"}.get(result["metadata"], "imported")
+        event_action = {"CREATE": "created", "UPDATE": "updated", "ENRICH": "enriched"}.get(result["metadata"], "imported")
         if result["website"] == "published" and result["metadata"] != "skipped":
             flash(f"Conference website published and Event {event_action}. PHP execution status is managed by the hosting operator.", "success")
             return redirect(url_for("dashboard.conference_sites"))

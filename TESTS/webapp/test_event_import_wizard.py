@@ -748,3 +748,370 @@ def test_wizard_detects_host_only_destination(app, client):
     assert 'Deleting a dashboard entry does not delete' in response.text
     assert 'Atomic replace/update' in response.text
     assert (root/'index.html').read_text() == 'existing public website'
+
+
+# Synthetic relocation fixtures: no production conference identifiers or data.
+def _relocation_info(*, data=None, covers=1, invalid_cover=False, cover_metadata=None):
+    record = {
+        "type": "event",
+        "data": {
+            "uid": "event_example_2099", "slug": "example-2099", "title": "Example conference",
+            "location": "New venue, New city", "description": "Updated conference description.",
+            "start_date": "2099-06-10", "end_date": "2099-06-14",
+            "date_text": "10–14 June 2099", "date_precision": "range",
+            "remote_url": "https://conference.example/new/", "event_type": "conference",
+        } if data is None else data,
+        "assets": [{"path": f"image/new-{i}.svg", "role": "cover", "kind": "image",
+                    "is_primary": True, "sort_order": 1} for i in range(covers)],
+    }
+    if cover_metadata:
+        record["assets"][0].update(cover_metadata)
+    records = (json.dumps(record) + "\n").encode()
+    files = {
+        "assets/" + record["assets"][i]["path"].removeprefix("assets/"): (b"not an image" if invalid_cover else
+            f'<svg xmlns="http://www.w3.org/2000/svg"><title>New cover {i}</title></svg>'.encode())
+        for i in range(covers)
+    }
+    manifest = {
+        "format": "mifp-content", "format_version": 1, "scope": "events", "records": 1,
+        "counts": {"event": 1}, "records_sha256": hashlib.sha256(records).hexdigest(),
+        "files": [{"archive_path": name, "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+                  for name, content in files.items()],
+    }
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", json.dumps(manifest))
+        archive.writestr("records.jsonl", records)
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return output.getvalue()
+
+
+@pytest.fixture
+def relocation(app, monkeypatch):
+    from mifp_app.services.assets import store_asset
+
+    monkeypatch.setattr(Config, "ASSETS_DIR", Path(app.config["ASSETS_DIR"]))
+    with _conn(app) as conn:
+        other = conn.execute(
+            "INSERT INTO events(uid,slug,title,review_status) VALUES('other','other','Other event','published')"
+        ).lastrowid
+        event = conn.execute(
+            """INSERT INTO events(uid,slug,title,location,description,start_date,end_date,date_text,
+               date_precision,remote_url,event_type,series_key,parent_event_id,sort_order,review_status,is_featured)
+               VALUES('event_example_2099','example-2099','Example conference','Old venue, Old city',
+               'Original conference description.','2099-05-01','2099-05-03','1–3 May 2099','range',
+               'https://conference.example/old/','conference','manual-series',?,17,'published',1)""", (other,)
+        ).lastrowid
+        ids = {}
+        for role in ("cover", "gallery", "logo", "document"):
+            path = Path(app.config["TMP_DIR"]) / f"old-{role}.svg"
+            path.write_text(f'<svg xmlns="http://www.w3.org/2000/svg"><title>{role}</title></svg>')
+            asset = store_asset(conn, path, app.config["ASSETS_DIR"], kind="image", commit=False)
+            ids[role] = asset
+            conn.execute(
+                "INSERT INTO asset_links(asset_id,entity_type,entity_id,role,is_primary,sort_order) VALUES(?,'event',?,?,1,1)",
+                (asset, event, role),
+            )
+        conn.execute(
+            "INSERT INTO asset_links(asset_id,entity_type,entity_id,role,is_primary) VALUES(?,'event',?,'cover',1)",
+            (ids["cover"], other),
+        )
+        conn.commit()
+    return event, other, ids
+
+
+def _validate_relocation(client, bundle=None, website=None):
+    files = {"info_package": (io.BytesIO(bundle or _relocation_info()), "example_INFO.zip")}
+    if website:
+        files["website_package"] = (io.BytesIO(website), "example_WEBSITE.zip")
+    response = client.post("/dashboard/conferences/import/validate", data=files, content_type="multipart/form-data")
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    return body.split('name="token" value="', 1)[1].split('"', 1)[0], body
+
+
+def _apply_relocation(client, token, **extra):
+    return client.post("/dashboard/conferences/import/apply", data={
+        "token": token, "destination": "example-2099", "forthcoming": "1", **extra,
+    })
+
+
+def test_event_authoritative_relocation_is_scoped_idempotent_and_public(app, client, relocation):
+    event, other, ids = relocation
+    with _conn(app) as conn:
+        old_asset = dict(conn.execute("SELECT * FROM assets WHERE id=?", (ids["cover"],)).fetchone())
+        original_other = dict(conn.execute("SELECT * FROM events WHERE id=?", (other,)).fetchone())
+        original_unrelated = [tuple(row) for row in conn.execute(
+            "SELECT * FROM asset_links WHERE entity_id=? AND role<>'cover' ORDER BY id", (event,)
+        )]
+    for _ in range(2):
+        token, preview = _validate_relocation(client)
+        assert "Enrich existing event (default)" in preview
+        assert "Update existing event" in preview
+        assert "&lt;built-in" not in preview
+        if _ == 0:
+            assert 'data-metadata-preview-mode="update" hidden>Apply</span>' in preview
+        if _ == 0:
+            assert "Old venue, Old city" in preview and "New venue, New city" in preview
+        else:
+            assert "No changed editable metadata." in preview
+        assert _apply_relocation(client, token, metadata_mode="update").status_code == 302
+    with _conn(app) as conn:
+        row = dict(conn.execute("SELECT * FROM events WHERE id=?", (event,)).fetchone())
+        assert (row["id"], row["uid"], row["slug"]) == (event, "event_example_2099", "example-2099")
+        assert row["location"] == "New venue, New city"
+        assert row["description"] == "Updated conference description."
+        assert (row["start_date"], row["end_date"], row["date_text"], row["date_precision"]) == (
+            "2099-06-10", "2099-06-14", "10–14 June 2099", "range")
+        assert row["remote_url"] == "https://conference.example/new/"
+        assert (row["series_key"], row["parent_event_id"], row["sort_order"]) == ("manual-series", other, 17)
+        cover = conn.execute(
+            "SELECT a.*,al.is_primary FROM asset_links al JOIN assets a ON a.id=al.asset_id "
+            "WHERE al.entity_type='event' AND al.entity_id=? AND al.role='cover'", (event,)
+        ).fetchall()
+        assert len(cover) == 1 and cover[0]["is_primary"] == 1
+        assert cover[0]["id"] != ids["cover"]
+        assert conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == 5
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM import_records WHERE entity_id=?", (event,)).fetchone()[0] == 2
+        assert dict(conn.execute("SELECT * FROM assets WHERE id=?", (ids["cover"],)).fetchone()) == old_asset
+        assert resolve_db_asset_path(app.config["ASSETS_DIR"], old_asset["path"]).is_file()
+        assert dict(conn.execute("SELECT * FROM events WHERE id=?", (other,)).fetchone()) == original_other
+        assert conn.execute("SELECT asset_id FROM asset_links WHERE entity_id=?", (other,)).fetchone()[0] == ids["cover"]
+        assert [tuple(r) for r in conn.execute(
+            "SELECT * FROM asset_links WHERE entity_id=? AND role<>'cover' ORDER BY id", (event,)
+        )] == original_unrelated
+        cover_filename = Path(cover[0]["path"]).name
+    for url in ("/", "/events", "/events/example-2099"):
+        page = client.get(url).get_data(as_text=True)
+        assert "New venue, New city" in page
+        assert cover_filename in page
+        assert "Old venue, Old city" not in page
+    assert "Updated conference description." in client.get("/events/example-2099").text
+
+
+def test_event_enrichment_remains_default_and_preserves_conflicts(app, client, relocation):
+    event, _, ids = relocation
+    token, preview = _validate_relocation(client)
+    assert "ENRICH" in preview and "Preserve current" in preview
+    _apply_relocation(client, token, existing_mode="replace")  # Website option cannot authorize metadata replacement.
+    with _conn(app) as conn:
+        row = conn.execute("SELECT * FROM events WHERE id=?", (event,)).fetchone()
+        assert row["location"] == "Old venue, Old city"
+        assert row["description"] == "Original conference description."
+        assert conn.execute("SELECT COUNT(*) FROM asset_links WHERE entity_id=? AND role='cover'", (event,)).fetchone()[0] == 2
+        primary = conn.execute("SELECT asset_id FROM asset_links WHERE entity_id=? AND role='cover' AND is_primary=1", (event,)).fetchone()[0]
+        assert primary == ids["cover"]
+
+
+@pytest.mark.parametrize("empty", [None, "", "   "])
+def test_authoritative_omitted_and_empty_values_and_absent_cover_preserve_data(app, client, relocation, empty):
+    event, _, ids = relocation
+    data = {"uid": "event_example_2099", "slug": "example-2099", "title": "New conference title",
+            "location": empty, "description": empty, "remote_url": empty, "end_date": empty}
+    token, _ = _validate_relocation(client, _relocation_info(data=data, covers=0))
+    _apply_relocation(client, token, metadata_mode="update", forthcoming="0")
+    with _conn(app) as conn:
+        row = conn.execute("SELECT * FROM events WHERE id=?", (event,)).fetchone()
+        assert row["title"] == "New conference title"
+        assert row["location"] == "Old venue, Old city"
+        assert row["description"] == "Original conference description."
+        assert row["remote_url"] == "https://conference.example/old/"
+        assert row["end_date"] == "2099-05-03"
+        assert row["start_date"] == "2099-05-01"
+        assert row["is_featured"] == 0 and row["review_status"] == "published"
+        assert conn.execute("SELECT asset_id FROM asset_links WHERE entity_id=? AND role='cover'", (event,)).fetchone()[0] == ids["cover"]
+
+
+@pytest.mark.parametrize("stage", ["preview", "apply"])
+def test_event_conflicting_uid_slug_is_rejected_without_writes(app, client, relocation, stage):
+    event, other, _ = relocation
+    if stage == "apply":
+        token, _ = _validate_relocation(client)
+    with _conn(app) as conn:
+        conn.execute("UPDATE events SET slug='moved-alias' WHERE id=?", (event,))
+        conn.execute("UPDATE events SET slug='example-2099' WHERE id=?", (other,))
+        conn.commit()
+        before = [tuple(r) for r in conn.execute("SELECT * FROM events ORDER BY id")]
+    if stage == "preview":
+        response = client.post("/dashboard/conferences/import/validate", data={
+            "info_package": (io.BytesIO(_relocation_info()), "example.zip")}, content_type="multipart/form-data")
+    else:
+        response = _apply_relocation(client, token, metadata_mode="update")
+    assert response.status_code == 302
+    with _conn(app) as conn:
+        assert [tuple(r) for r in conn.execute("SELECT * FROM events ORDER BY id")] == before
+        assert conn.execute("SELECT COUNT(*) FROM import_runs").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("identity", ["uid", "slug", "inferred", "wrong-uid"])
+def test_authoritative_matching_preserves_identity_and_refuses_inferred_matches(app, client, relocation, identity):
+    from mifp_app.services.importers import _import_identity
+
+    event, _, _ = relocation
+    data = {"uid": "event_example_2099", "slug": "example-2099", "title": "Updated conference",
+            "location": "New city"}
+    with _conn(app) as conn:
+        if identity == "uid":
+            data["slug"] = "new-alias"
+        elif identity == "slug":
+            conn.execute("UPDATE events SET uid=NULL WHERE id=?", (event,))
+        elif identity == "wrong-uid":
+            data["uid"] = "different_uid"
+        else:
+            data.update(uid="unmatched", slug="unmatched")
+            # Provenance provides a shared enrichment match, but no overwrite authority.
+            conn.execute("INSERT INTO import_runs(id,name,source_kind,status) VALUES(99,'old','jsonl-v2','completed')")
+            conn.execute("INSERT INTO import_records(import_run_id,entity_type,entity_id,content_hash) VALUES(99,'event',?,?)", (
+                event, _import_identity(data)[1]))
+        conn.commit()
+        original = dict(conn.execute("SELECT * FROM events WHERE id=?", (event,)).fetchone())
+    bundle = _relocation_info(data=data, covers=0)
+    if identity == "wrong-uid":
+        response = client.post("/dashboard/conferences/import/validate", data={
+            "info_package": (io.BytesIO(bundle), "example.zip")}, content_type="multipart/form-data")
+        assert response.status_code == 302
+    else:
+        token, preview = _validate_relocation(client, bundle)
+        if identity == "inferred":
+            assert 'value="update" disabled' in preview
+        _apply_relocation(client, token, metadata_mode="update")
+    with _conn(app) as conn:
+        row = dict(conn.execute("SELECT * FROM events WHERE id=?", (event,)).fetchone())
+        assert (row["id"], row["uid"], row["slug"]) == (original["id"], original["uid"], original["slug"])
+        assert row["location"] == ("New city" if identity in {"uid", "slug"} else original["location"])
+
+
+@pytest.mark.parametrize("failure", ["ambiguous-cover", "invalid-cover", "persistence", "dates"])
+def test_authoritative_update_rolls_back_metadata_assets_and_provenance(app, client, relocation, monkeypatch, failure):
+    event, _, _ = relocation
+    import mifp_app.services.event_import as service
+    bundle = _relocation_info(covers=2 if failure == "ambiguous-cover" else 1, invalid_cover=failure == "invalid-cover")
+    if failure == "dates":
+        bundle = _relocation_info(data={"uid": "event_example_2099", "slug": "example-2099", "title": "Changed",
+                                         "start_date": "2099-06-01"}, covers=0)
+    token, preview = _validate_relocation(client, bundle)
+    if failure in {"ambiguous-cover", "dates"}:
+        assert 'value="update" disabled' in preview
+    if failure == "persistence":
+        original_apply = service._apply_authoritative_event
+        def fail(*args, **kwargs):
+            original_apply(*args, **kwargs)
+            raise sqlite3.OperationalError("synthetic persistence failure")
+        monkeypatch.setattr(service, "_apply_authoritative_event", fail)
+    with _conn(app) as conn:
+        before = {table: [tuple(r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY id")]
+                  for table in ("events", "assets", "asset_links", "import_runs", "import_records")}
+    files = {path.relative_to(app.config["ASSETS_DIR"]): path.read_bytes()
+             for path in Path(app.config["ASSETS_DIR"]).rglob("*") if path.is_file()}
+    _apply_relocation(client, token, metadata_mode="update")
+    with _conn(app) as conn:
+        assert {table: [tuple(r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY id")] for table in before} == before
+    assert {path.relative_to(app.config["ASSETS_DIR"]): path.read_bytes()
+            for path in Path(app.config["ASSETS_DIR"]).rglob("*") if path.is_file()} == files
+
+
+def test_event_changed_after_preview_requires_revalidation(app, client, relocation):
+    event, _, _ = relocation
+    token, _ = _validate_relocation(client)
+    with _conn(app) as conn:
+        conn.execute("UPDATE events SET location='Concurrent edit' WHERE id=?", (event,))
+        conn.commit()
+    _apply_relocation(client, token, metadata_mode="update")
+    with _conn(app) as conn:
+        assert conn.execute("SELECT location FROM events WHERE id=?", (event,)).fetchone()[0] == "Concurrent edit"
+        assert conn.execute("SELECT COUNT(*) FROM import_runs").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("mode,website_mode", [("enrich", "replace"), ("update", "reject")])
+def test_website_and_metadata_replacement_are_independent(app, client, relocation, mode, website_mode):
+    event, _, _ = relocation
+    website = _website(root="example-2099", yaml_text="""\
+template:
+  version: 1.0.0
+site:
+  title: Example conference
+conference:
+  full_name: Example conference
+  acronym: Example
+  start_date: '2099-06-10'
+  end_date: '2099-06-14'
+""")
+    if website_mode == "replace":
+        destination = Path(app.config["EVENTS_LOCAL_ROOT"]) / "example-2099"
+        destination.mkdir()
+        (destination / "index.html").write_text("Previous website")
+    token, _ = _validate_relocation(client, website=website)
+    response = _apply_relocation(client, token, metadata_mode=mode, existing_mode=website_mode, accept_warnings="1")
+    assert response.headers["Location"].endswith("/dashboard/conferences")
+    with _conn(app) as conn:
+        location = conn.execute("SELECT location FROM events WHERE id=?", (event,)).fetchone()[0]
+        assert location == ("New venue, New city" if mode == "update" else "Old venue, Old city")
+    assert (Path(app.config["EVENTS_LOCAL_ROOT"]) / "example-2099/index.html").is_file()
+
+
+def test_authoritative_preserves_unrelated_metadata_even_when_package_supplies_it(app, client, relocation):
+    event, other, _ = relocation
+    data = {"uid": "event_example_2099", "slug": "example-2099", "title": "Updated conference",
+            "series_key": "incoming-series", "sort_order": 99, "parent_event_id": None,
+            "speakers": ["Incoming speaker"]}
+    token, _ = _validate_relocation(client, _relocation_info(data=data, covers=0))
+    _apply_relocation(client, token, metadata_mode="update")
+    with _conn(app) as conn:
+        row = conn.execute("SELECT * FROM events WHERE id=?", (event,)).fetchone()
+        assert row["title"] == "Updated conference"
+        assert (row["series_key"], row["sort_order"], row["parent_event_id"], row["speakers_json"]) == ("manual-series", 17, other, "[]")
+
+
+def test_authoritative_cover_uses_packaged_bytes_even_when_asset_identity_is_reused(app, client, relocation):
+    event, other, ids = relocation
+    with _conn(app) as conn:
+        conn.execute("UPDATE assets SET uid='stable-cover',source_url='https://conference.example/cover.svg' WHERE id=?", (ids["cover"],))
+        conn.commit()
+        original = dict(conn.execute("SELECT * FROM assets WHERE id=?", (ids["cover"],)).fetchone())
+    bundle = _relocation_info(cover_metadata={
+        "uid": "stable-cover", "path": original["path"], "url": original["source_url"],
+        "checksum": hashlib.sha256(b'<svg xmlns="http://www.w3.org/2000/svg"><title>New cover 0</title></svg>').hexdigest(),
+    })
+    for _ in range(2):
+        token, _ = _validate_relocation(client, bundle)
+        _apply_relocation(client, token, metadata_mode="update")
+    with _conn(app) as conn:
+        selected = conn.execute("SELECT asset_id FROM asset_links WHERE entity_type='event' AND entity_id=? AND role='cover'", (event,)).fetchall()
+        assert len(selected) == 1 and selected[0][0] != ids["cover"]
+        assert conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == 5
+        assert dict(conn.execute("SELECT * FROM assets WHERE id=?", (ids["cover"],)).fetchone()) == original
+        assert conn.execute("SELECT asset_id FROM asset_links WHERE entity_id=?", (other,)).fetchone()[0] == ids["cover"]
+    assert b'<title>cover</title>' in resolve_db_asset_path(app.config["ASSETS_DIR"], original["path"]).read_bytes()
+    with _conn(app) as conn:
+        incoming_path = conn.execute("SELECT path FROM assets WHERE id=?", (selected[0][0],)).fetchone()[0]
+    filename = incoming_path.removeprefix("assets/")
+    assert filename in client.get("/events/example-2099").text
+    assert "New cover 0" in client.get("/media/" + filename).text
+
+
+@pytest.mark.parametrize("supplied_url", [None, "https://events.vpsbox.home.arpa/custom/"])
+def test_authoritative_url_is_independent_of_website_destination(app, client, relocation, supplied_url):
+    event, _, _ = relocation
+    previous_url = "https://events.vpsbox.home.arpa/original/"
+    with _conn(app) as conn:
+        conn.execute("UPDATE events SET remote_url=? WHERE id=?", (previous_url, event))
+        conn.commit()
+    data = {"uid": "event_example_2099", "slug": "example-2099", "title": "Example conference"}
+    if supplied_url is not None:
+        data["remote_url"] = supplied_url
+    website = _website(root="example-2099", yaml_text="""\
+template:
+  version: 1.0.0
+site:
+  title: Example conference
+conference:
+  full_name: Example conference
+  acronym: Example
+""")
+    token, _ = _validate_relocation(client, _relocation_info(data=data, covers=0), website=website)
+    response = _apply_relocation(client, token, metadata_mode="update", existing_mode="reject", accept_warnings="1")
+    assert response.headers["Location"].endswith("/dashboard/conferences")
+    with _conn(app) as conn:
+        assert conn.execute("SELECT remote_url FROM events WHERE id=?", (event,)).fetchone()[0] == (supplied_url or previous_url)

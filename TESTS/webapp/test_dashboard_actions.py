@@ -976,7 +976,7 @@ def test_version_release_page_exposes_source_and_runtime_versions(client):
     assert response.status_code == 200
     body = response.get_data(as_text=True)
     assert "Version &amp; release" in body or "Version & release" in body
-    assert "v1.0.2" in body
+    assert "v1.0.3" in body
     assert "Database schema" in body
     assert "MIFP content package" in body
     assert "Release changes stay outside the container" in body

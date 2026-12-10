@@ -191,13 +191,42 @@ server configuration. CRC/integrity is checked before extraction.
 
 “Reject if exists” is the default. “Replace/update atomically” affects only the
 selected event directory; it never deletes sibling conference directories.
-Metadata is upserted by UID, then slug, so a repeated INFO import updates rather than duplicates the event. WEBSITE-only imports never create an Event record. INFO-only imports never create or replace a conference directory.
+Existing INFO records offer two independent metadata operations:
 
-When INFO is imported, the wizard explicitly asks whether the Event should be featured in the homepage **Forthcoming** section. That operator choice sets `events.is_featured`; the INFO package still owns the Event review status, and only `published` Events are publicly visible.
+- **Enrich existing event** (default): use the shared enrichment importer. Fill
+  missing/placeholder fields, preserve populated text and add/reuse asset links.
+  Existing title-expansion and primary-link normalization rules still apply.
+- **Update existing event**: explicitly replace supplied, non-empty `title`,
+  `location`, `description`, `start_date`, `end_date`, `date_text`,
+  `date_precision`, `remote_url` and `event_type`. Omitted, null and empty values
+  preserve stored data. Identity, relationships, ordering, series metadata and
+  other manually managed fields remain unchanged. The existing publication and
+  Forthcoming controls still apply; package versions never authorize overwrites.
+
+Preview and apply resolve exact UID first, then an unambiguous exact slug.
+Conflicting UID/slug records or a slug owned by a different non-empty UID are
+rejected. Only enrichment may fall back to shared provenance/series matching;
+these inferred matches cannot authorize replacement. New events use the existing
+creation flow. Apply revalidates the package and identity under the write lock.
+If the displayed metadata comparison changed, validate the package again.
+
+The review shows current/incoming changed fields and the result for the selected
+mode. Update requires at most one incoming image cover. It imports/reuses that
+asset, makes it the primary cover and removes superseded `cover` associations
+from this event only. Gallery, logo, document and attachment links remain;
+underlying old/shared asset records and files are never deleted. No incoming
+cover means preserve the current cover. Repeating the same update is idempotent.
+Enrichment retains its additive cover behavior, including existing primary
+selection rules. Metadata mode never authorizes WEBSITE replacement.
+
+WEBSITE-only imports never create an Event record. INFO-only imports never create
+or replace a conference directory.
+
+When INFO is imported, the wizard explicitly asks whether the Event should be featured in the homepage **Forthcoming** section. That operator choice sets `events.is_featured`; the wizard publishes the Event independently of its transport-time review status, and only `published` Events are publicly visible.
 
 ## 14. Atomic import and rollback
 
-The server uploads to private staging and validates first. WEBSITE publication delegates the selected conference directory to `EventSitePublisher`; the local backend uses a same-filesystem atomic swap. INFO import runs inside the database transaction and installs only its declared assets. With both packages, the two operations commit as one import. On failure the database/assets roll back and any replaced website directory is restored. A retained rollback copy is scoped to that conference.
+The server uploads to private staging and validates first. WEBSITE publication delegates the selected conference directory to `EventSitePublisher`; the local backend uses a same-filesystem atomic swap. INFO import runs inside the database transaction and installs only its declared assets. Metadata and asset associations commit together; validation/persistence errors before that commit roll them back and undo newly installed asset files. With both packages, metadata commits before WEBSITE publication. A later publisher failure does not roll back committed Event/INFO metadata; the publisher retains/restores its previous public tree according to the existing backend guarantees. A retained rollback copy is scoped to that conference.
 
 The dashboard records the current WEBSITE package version/hash and one bounded previous package snapshot. When the rollback directory is still available, **Conference sites → Restore previous** atomically swaps the current and previous WEBSITE versions; Event/INFO metadata is not rolled back.
 

@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import stat
+import sqlite3
 import tempfile
 import time
 import zipfile
@@ -25,8 +26,9 @@ from uuid import uuid4
 import yaml
 
 from ..config import Config
-from .assets import AssetWriteSession
-from .data_portability import import_zip_payload, parse_zip_payload
+from .assets import AssetWriteSession, db_asset_file_is_valid, resolve_db_asset_path
+from .data_portability import _extract_zip_assets, import_zip_payload, parse_zip_payload
+from .importers import _find_existing_entity, _materialize_asset, _merge_assets, _merge_fields, _validate_record
 from .event_site_publisher import EventSitePublisher, PublicationError
 from .portability_contract import CONTENT_FORMAT, CONTENT_FORMAT_VERSION
 from .registration_safety import is_registration_path, is_safe_public_registration_scaffold
@@ -100,6 +102,7 @@ class Inspection:
     destination: str
     events_host: str
     db_action: str
+    metadata_preview: dict[str, Any] = field(default_factory=dict)
 
     @property
     def errors(self) -> list[Check]:
@@ -117,6 +120,7 @@ class Inspection:
             "destination": self.destination,
             "events_host": self.events_host,
             "db_action": self.db_action,
+            "metadata_preview": self.metadata_preview,
         }
 
 
@@ -359,6 +363,148 @@ def inspect_info(path: Path, filename: str) -> PackageInfo:
     )
 
 
+# Deliberately excludes identity, relationships, provenance, publication and
+# manually managed ordering/series fields. Only explicitly supplied values count.
+EVENT_UPDATE_FIELDS = (
+    "title", "location", "description", "start_date", "end_date",
+    "date_text", "date_precision", "remote_url", "event_type",
+)
+
+
+def _resolve_info_event(conn, info: PackageInfo, *, authoritative: bool = False):
+    """Resolve exact identity consistently, without inferred overwrite authority."""
+    rows = conn.execute(
+        "SELECT * FROM events WHERE uid=? OR slug=? ORDER BY id", (info.uid, info.slug)
+    ).fetchall()
+    if len(rows) > 1:
+        raise ValueError("INFO UID and slug identify different events; import rejected.")
+    if rows:
+        row = rows[0]
+        if row["uid"] and row["uid"] != info.uid:
+            raise ValueError("INFO slug belongs to an event with a different UID; import rejected.")
+        return row
+    if authoritative:
+        raise ValueError("Update existing event requires an exact UID or unambiguous slug match.")
+    # Keep ordinary enrichment's provenance/series matching, including its
+    # portable-export slug-only convention. Never use these to authorize update.
+    _, data, links, _, meta = _validate_record(info.record, 1)
+    if meta.get("exported_from_id"):
+        return None
+    inferred = _find_existing_entity(conn, "event", data, links)
+    return conn.execute("SELECT * FROM events WHERE id=?", (inferred["id"],)).fetchone() if inferred else None
+
+
+def _event_update_values(info: PackageInfo, current: dict) -> dict:
+    _, data, _, assets, _ = _validate_record(info.record, 1)
+    raw = info.record["data"]
+    updates = {
+        key: data[key] for key in EVENT_UPDATE_FIELDS
+        if key in raw and str(raw[key] or "").strip() and data.get(key) not in (None, "")
+    }
+    effective = {**current, **updates}
+    if effective.get("start_date") and effective.get("end_date") and effective["end_date"] < effective["start_date"]:
+        raise ValueError("Event end date cannot be before its start date.")
+    covers = [asset for asset in assets if asset["role"] == "cover"]
+    if len(covers) > 1:
+        raise ValueError("Authoritative update requires at most one incoming cover.")
+    if covers and covers[0].get("kind") not in (None, "image"):
+        raise ValueError("The incoming cover must be an image.")
+    return updates
+
+
+def _metadata_preview(conn, info: PackageInfo, existing) -> dict:
+    if existing is None:
+        return {}
+    current = dict(existing)
+    _, data, _, assets, _ = _validate_record(info.record, 1)
+    # Exercise the actual enrichment policy on an isolated in-memory row. This
+    # keeps the preview exact without writing to the installation's database or
+    # maintaining a second implementation of the shared merge rules.
+    with sqlite3.connect(":memory:") as preview_conn:
+        preview_conn.row_factory = sqlite3.Row
+        columns = list(current)
+        preview_conn.execute("CREATE TABLE events (" + ",".join(f'"{key}"' for key in columns) + ")")
+        preview_conn.execute("INSERT INTO events VALUES (" + ",".join("?" for _ in columns) + ")", tuple(current.values()))
+        _merge_fields(preview_conn, "events", current["id"], {k: v for k, v in data.items() if k != "slug"})
+        enriched = dict(preview_conn.execute("SELECT * FROM events").fetchone())
+    update_error = ""
+    updates = {}
+    try:
+        _resolve_info_event(conn, info, authoritative=True)
+        updates = _event_update_values(info, current)
+    except ValueError as exc:
+        update_error = str(exc)
+    changes = []
+    for key in EVENT_UPDATE_FIELDS:
+        if key in info.record["data"] and data.get(key) not in (None, "") and data[key] != current.get(key):
+            changes.append({
+                "field": key, "current": current.get(key), "incoming": data[key],
+                "enrich": "Apply" if enriched.get(key) != current.get(key) else "Preserve current",
+                "update": "Apply" if key in updates else "Preserve current",
+            })
+    covers = [dict(row) for row in conn.execute(
+        """SELECT a.filename, a.path, al.is_primary, al.sort_order FROM asset_links al
+           JOIN assets a ON a.id=al.asset_id
+           WHERE al.entity_type='event' AND al.entity_id=? AND al.role='cover'
+           ORDER BY al.is_primary DESC, al.sort_order, al.id""", (current["id"],)
+    )]
+    return {
+        "event_id": current["id"], "uid": current["uid"], "slug": current["slug"],
+        "changes": changes, "update_error": update_error,
+        "current_covers": covers,
+        "incoming_covers": [asset.get("path") or asset.get("url") for asset in assets if asset["role"] == "cover"],
+    }
+
+
+def _apply_authoritative_event(conn, info: PackageInfo, original: dict, info_path: Path,
+                               assets_dir: Path, asset_session: AssetWriteSession) -> int:
+    updates = _event_update_values(info, original)
+    # Shared ingestion retains its normal asset/provenance handling. Restore
+    # non-editable event values from the locked snapshot so enrichment defaults
+    # cannot alter canonical identity or unrelated metadata in update mode.
+    values = {key: value for key, value in original.items() if key not in {"id", "created_at", "updated_at"}}
+    values.update(updates)
+    conn.execute(
+        "UPDATE events SET " + ",".join(f'"{key}"=?' for key in values) + ",updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (*values.values(), original["id"]),
+    )
+    _, _, _, assets, _ = _validate_record(info.record, 1)
+    # Import assets once through the shared machinery, with packaged cover
+    # identity based on its bytes. An old UID/URL/path must not resolve new cover
+    # content to the previous (possibly shared) asset record.
+    with tempfile.TemporaryDirectory(prefix="mifp-event-assets-") as tmp:
+        source = Path(tmp) / "assets"
+        _extract_zip_assets(info_path, source)
+        for spec in assets:
+            if spec["role"] == "cover" and spec.get("path") and resolve_db_asset_path(source, spec["path"]).is_file():
+                for key in ("uid", "checksum", "content_sha256"):
+                    spec.pop(key, None)
+        linked = _merge_assets(conn, "event", original["id"], assets, assets_dir=assets_dir,
+                      asset_source_dir=source, file_session=asset_session)
+        cover = next((asset for asset in assets if asset["role"] == "cover"), None)
+        if cover is None:
+            return linked
+        asset_id = _materialize_asset(conn, cover, assets_dir, asset_source_dir=source, file_session=asset_session)
+    asset = conn.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
+    if not asset or asset["kind"] != "image" or not (
+        db_asset_file_is_valid(assets_dir, asset["path"], kind="image", mime_type=asset["mime_type"], filename=asset["filename"])
+        or (asset["is_external"] and asset["source_url"])
+    ):
+        raise ValueError("The incoming cover is not a usable public image.")
+    # Singleton cover assignment, scoped to this event. Unlike a manual cover
+    # change, an authoritative bundle removes superseded cover associations;
+    # existing gallery/logo/document associations and shared assets stay intact.
+    conn.execute(
+        "DELETE FROM asset_links WHERE entity_type='event' AND entity_id=? AND role='cover' AND asset_id<>?",
+        (original["id"], asset_id),
+    )
+    conn.execute(
+        "UPDATE asset_links SET is_primary=1 WHERE entity_type='event' AND entity_id=? AND role='cover' AND asset_id=?",
+        (original["id"], asset_id),
+    )
+    return linked
+
+
 def _identity(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(value or "").casefold())
 
@@ -423,11 +569,12 @@ def inspect_packages(conn, website_path: Path | None, info_path: Path | None,
     destination = normalize_destination(destination)
     existing = None
     if info:
-        existing = conn.execute("SELECT id FROM events WHERE uid=? OR slug=? ORDER BY id LIMIT 1", (info.uid, info.slug)).fetchone()
-    db_action = "UPDATE" if existing else ("CREATE" if info else "SKIP")
+        existing = _resolve_info_event(conn, info)
+    db_action = "ENRICH" if existing else ("CREATE" if info else "SKIP")
     return Inspection(
         website, info, checks, destination,
         events_origin(events_domain or Config.EVENTS_PUBLIC_BASE_URL), db_action,
+        _metadata_preview(conn, info, existing) if info else {},
     )
 
 
@@ -575,8 +722,11 @@ def apply_import(conn, inspection: Inspection, website_path: Path | None, info_p
                  assets_dir: Path, destination: str,
                  publish_website: bool, import_metadata: bool,
                  forthcoming: bool | None = None,
+                 metadata_mode: str = "enrich",
                  replace: bool, keep_rollback: bool,
                  public_base_url: str | None = None) -> dict[str, Any]:
+    if metadata_mode not in {"enrich", "update"}:
+        raise ValueError("Invalid event metadata mode.")
     destination = normalize_destination(destination)
     if publish_website and not website_path:
         raise ValueError("Publish website requires a validated WEBSITE package.")
@@ -596,20 +746,37 @@ def apply_import(conn, inspection: Inspection, website_path: Path | None, info_p
         event_id = None
         metadata_summary = None
         if import_metadata:
+            # Re-read the staged INFO and resolve identity under the write lock.
+            inspection.info = inspect_info(info_path, inspection.info.filename)
+            original = _resolve_info_event(conn, inspection.info, authoritative=metadata_mode == "update")
+            if metadata_mode == "update":
+                _event_update_values(inspection.info, dict(original))
             metadata_summary = import_zip_payload(
                 conn, info_path, inspection.info.scope or "events", Path(assets_dir), dry_run=False,
                 commit=False, file_session=asset_session,
+                skip_assets=metadata_mode == "update",
                 source_name=inspection.info.filename,
             )
             if metadata_summary.get("errors") or metadata_summary.get("asset_errors"):
                 raise ValueError("INFO import reported record or asset errors.")
-            row = conn.execute(
-                "SELECT id FROM events WHERE uid=? OR slug=? ORDER BY id LIMIT 1",
-                (inspection.info.uid, inspection.info.slug),
-            ).fetchone()
+            row = _resolve_info_event(conn, inspection.info)
             if not row:
                 raise ValueError("Imported event record could not be resolved.")
             event_id = int(row["id"])
+            if original is not None and event_id != original["id"]:
+                raise ValueError("Imported event identity changed; import rejected.")
+            if metadata_mode == "update":
+                metadata_summary["linked_assets"] = _apply_authoritative_event(
+                    conn, inspection.info, dict(original), info_path, Path(assets_dir), asset_session
+                )
+                # Asset processing was deferred to the event-specific update;
+                # keep the normal import run's recorded counters accurate.
+                conn.execute(
+                    """UPDATE import_runs SET stats_json=? WHERE id=(
+                       SELECT import_run_id FROM import_records
+                       WHERE entity_type='event' AND entity_id=? ORDER BY id DESC LIMIT 1)""",
+                    (json.dumps(metadata_summary, ensure_ascii=False), event_id),
+                )
             if forthcoming is not None:
                 # INFO imported from this wizard is an editorial publication
                 # action: the Event must be visible on the public Events page.
@@ -625,15 +792,12 @@ def apply_import(conn, inspection: Inspection, website_path: Path | None, info_p
                 )
 
         if inspection.info:
-            existing_event = conn.execute(
-                "SELECT id FROM events WHERE uid=? OR slug=? ORDER BY id LIMIT 1",
-                (inspection.info.uid, inspection.info.slug),
-            ).fetchone()
+            existing_event = _resolve_info_event(conn, inspection.info)
             event_id = event_id or (int(existing_event["id"]) if existing_event else None)
         base_url = public_base_url or Config.EVENTS_PUBLIC_BASE_URL
         if import_metadata and event_id:
             current_url = conn.execute("SELECT remote_url FROM events WHERE id=?", (event_id,)).fetchone()[0]
-            if publish_website and _use_generated_event_url(current_url, base_url):
+            if publish_website and metadata_mode == "enrich" and _use_generated_event_url(current_url, base_url):
                 conn.execute(
                     "UPDATE events SET remote_url=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (destination_url(base_url, destination), event_id),
@@ -717,7 +881,8 @@ def apply_import(conn, inspection: Inspection, website_path: Path | None, info_p
                 )
         conn.commit()
         committed = True
-        summary["metadata"] = inspection.db_action if import_metadata else "skipped"
+        summary["metadata"] = (("UPDATE" if metadata_mode == "update" else "ENRICH") if original is not None else "CREATE") if import_metadata else "skipped"
+        summary["metadata_mode"] = metadata_mode if import_metadata else None
         summary["forthcoming"] = forthcoming if import_metadata else None
         if publish_website:
             assert stage is not None and site_id is not None

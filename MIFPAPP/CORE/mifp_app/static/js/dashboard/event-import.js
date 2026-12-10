@@ -58,6 +58,18 @@
     updatePreview();
   });
 
+  const metadataMode = wizard.querySelector('[data-metadata-mode]');
+  function updateMetadataPreview() {
+    const mode = metadataMode?.value || 'enrich';
+    wizard.querySelectorAll('[data-metadata-preview-mode]').forEach((item) => {
+      item.hidden = item.dataset.metadataPreviewMode !== mode;
+    });
+    const action = wizard.querySelector('[data-review-metadata-action]');
+    if (action && metadataMode) action.textContent = mode === 'update' ? 'UPDATE' : 'ENRICH';
+  }
+  metadataMode?.addEventListener('change', updateMetadataPreview);
+  updateMetadataPreview();
+
   const forthcomingReview = wizard.querySelector('[data-review-forthcoming]');
   wizard.querySelectorAll('[data-forthcoming]').forEach((input) => {
     input.addEventListener('change', () => {

@@ -129,7 +129,7 @@ sudo mifpctl mail-diagnose
 `update` usa la release GHCR e il workflow esistente; non applica Caddy, non
 cambia publisher, non ripubblica siti e non revoca approvazioni PHP. Non usare
 `upgrade-db` o `restore-db`: questo aggiornamento non richiede una sostituzione
-del database. Verificare la versione **1.0.2** nella dashboard.
+del database. Verificare la versione della release prevista nella dashboard.
 
 ## Recupero in caso di errore
 
@@ -170,3 +170,45 @@ Le modifiche precedenti dell'Editor per il tracciamento durevole delle notifiche
 del WEBSITE. Per adottarle servirà esportare il WEBSITE dall'Editor aggiornato,
 revocare PHP, sostituire il pacchetto, revisionarlo e riabilitare esplicitamente
 `PLMCN-2027/regform`. Non è un prerequisito di questo aggiornamento host.
+
+
+## Patch 1.0.3: aggiornamento metadata eventi
+
+La patch aggiunge **Update existing event** al wizard WEBSITE/INFO, distinto da
+**Enrich existing event** (default) e dalla sostituzione dei file WEBSITE. Il
+confronto mostra valori attuali/in arrivo; l'update conserva ID, UID e slug,
+aggiorna i campi descrittivi non vuoti forniti e sostituisce le sole associazioni
+cover obsolete. I file e gli asset condivisi restano intatti. Preview e apply
+usano la stessa identità; i reimport sono idempotenti. Importer condiviso,
+contratti package e schema DB rimangono invariati.
+
+Per una VPS già funzionante con 1.0.2, questa patch richiede solo l'immagine
+applicativa prodotta dalla CI. Non ripetere i passi host/PHP/mail di questa guida.
+Dopo merge e pipeline riuscita, sulla VPS:
+
+```bash
+sudo mifpctl backup
+sudo mifpctl check
+sudo mifpctl update
+sudo mifpctl status
+sudo mifpctl doctor
+```
+
+Verificare **1.0.3** in Dashboard → Version & release. `update` segue il canale
+GHCR configurato; per fissare il commit della patch usare invece
+`sudo mifpctl deploy sha-COMMIT_GIT_COMPLETO`, con il commit effettivamente
+pubblicato dalla CI. Non usare `upgrade-db`, `init` o `database --fresh`.
+Lo ZIP prodotto da `zip_it.sh` è uno snapshot sorgente, non un'immagine deployabile.
+
+Per correggere PLMCN-2027, aprire **Events → Import bundle** (oppure
+**Conference sites → Import WEBSITE / INFO**) e caricare soltanto l'INFO ZIP
+esistente. Selezionare **Update existing event**, verificare Casablanca,
+descrizione e copertina nel confronto, scegliere Forthcoming e confermare.
+Verificare dashboard, homepage ed evento pubblico. Il WEBSITE già aggiornato
+non richiede una nuova pubblicazione; non occorre rigenerare il package.
+Rivalidare eventuali import lasciati aperti prima dell'upgrade.
+
+Un errore prima del commit annulla metadata e associazioni asset. Rimane il
+limite preesistente delle importazioni combinate: un errore WEBSITE successivo
+al commit non annulla i metadata INFO. Il rollback immagine non annulla un
+aggiornamento editoriale già importato; conservare il backup prima di importare.

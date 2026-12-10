@@ -8,6 +8,16 @@ Fundamental Physics (MIFP)**, con pipeline locale per scraping e gestione dati.
 Lo stack resta volutamente semplice: **Flask, SQLite, Docker Compose e Caddy**.
 La produzione si rilascia esclusivamente via CI/CD.
 
+## Patch 1.0.3
+
+Il wizard INFO distingue **Enrich existing event** (default conservativo) da
+**Update existing event**: sostituzione esplicita dei metadata forniti e della
+cover, identità coerente tra preview/apply e reimport idempotenti. L'update
+rimuove le sole associazioni cover superate, conservando asset condivisi e dati
+non correlati. La scelta resta separata dalla sostituzione WEBSITE; importer
+condiviso, formato package e schema DB rimangono invariati.
+Vedere le [istruzioni di upgrade e reimport](docs/deployment/update-existing-vps.md#patch-103-aggiornamento-metadata-eventi).
+
 ## Funzionalità
 
 - **Sito pubblico** — home, eventi, archivio storico, news, membri,
